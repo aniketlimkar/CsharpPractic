@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -14,16 +15,12 @@ from pathlib import Path
 GITHUB_API = "https://api.github.com"
 
 
-def run_git(args: list[str], cwd: Path, token: str | None = None) -> subprocess.CompletedProcess:
-    command = ["git"]
-    if token:
-        command += [
-            "-c",
-            f"http.https://github.com/.extraheader=Authorization: Bearer {token}",
-        ]
-    command += args
-
-    return subprocess.run(command, cwd=cwd, text=True, check=True)
+def run_git(
+    args: list[str],
+    cwd: Path,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess:
+    return subprocess.run(["git"] + args, cwd=cwd, env=env, text=True, check=True)
 
 
 def api_request(token: str, method: str, path: str, payload: dict | None = None) -> dict:
@@ -103,9 +100,38 @@ def configure_remote(repo_dir: Path, username: str, repo_name: str, remote_name:
     return remote_url
 
 
+def make_askpass_script() -> Path:
+    script = tempfile.NamedTemporaryFile("w", delete=False, prefix="github-askpass-", suffix=".sh")
+    script.write(
+        "#!/bin/sh\n"
+        "case \"$1\" in\n"
+        "  *Username*) printf '%s\\n' \"$GITHUB_PUSH_USERNAME\" ;;\n"
+        "  *Password*) printf '%s\\n' \"$GITHUB_PUSH_TOKEN\" ;;\n"
+        "  *) printf '\\n' ;;\n"
+        "esac\n"
+    )
+    script.close()
+
+    path = Path(script.name)
+    path.chmod(0o700)
+    return path
+
+
 def push_repo(repo_dir: Path, token: str, remote_name: str, branch: str) -> None:
-    run_git(["push", "-u", remote_name, f"HEAD:{branch}"], repo_dir, token=token)
-    run_git(["push", remote_name, "--tags"], repo_dir, token=token)
+    askpass = make_askpass_script()
+    env = {
+        **os.environ,
+        "GIT_ASKPASS": str(askpass),
+        "GIT_TERMINAL_PROMPT": "0",
+        "GITHUB_PUSH_USERNAME": "x-access-token",
+        "GITHUB_PUSH_TOKEN": token,
+    }
+
+    try:
+        run_git(["push", "-u", remote_name, f"HEAD:{branch}"], repo_dir, env=env)
+        run_git(["push", remote_name, "--tags"], repo_dir, env=env)
+    finally:
+        askpass.unlink(missing_ok=True)
 
 
 def parse_args() -> argparse.Namespace:
@@ -201,7 +227,16 @@ def main() -> int:
     remote_url = configure_remote(repo_dir, username, repo_name, args.remote)
     print(f"Configured remote {args.remote}: {remote_url}")
     print(f"Pushing HEAD to {args.remote}/{args.branch}...")
-    push_repo(repo_dir, token, args.remote, args.branch)
+    try:
+        push_repo(repo_dir, token, args.remote, args.branch)
+    except subprocess.CalledProcessError as exc:
+        print(
+            f"Git push failed with exit code {exc.returncode}. "
+            "Check that the token has repository write access and is not expired or revoked.",
+            file=sys.stderr,
+        )
+        return exc.returncode
+
     print(f"Done: https://github.com/{username}/{repo_name}")
     return 0
 
